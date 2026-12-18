@@ -1,14 +1,14 @@
 # Marine Oil Spill Semantic Segmentation
 
-Semantic segmentation of marine oil spills from Synthetic Aperture Radar (SAR) satellite imagery using PyTorch (`DeepLabV3+` + `EfficientNetV2-S`) and custom imbalance-aware loss engineering.
+5-class semantic segmentation of marine oil spills from Synthetic Aperture Radar (SAR) satellite imagery using PyTorch (`DeepLabV3+` + `EfficientNetV2-S` + depthwise-separable refinement head) and imbalance-aware composite loss engineering.
 
-By framing oil spill detection as a 5-class semantic segmentation task, the model not only detects the presence of oil but traces its geometric boundaries while distinguishing real spills from environmental look-alikes (sun-glare, wind-roughened water, and biological slicks).
+By framing oil spill detection as pixel-level semantic segmentation, the model traces exact spill boundaries while separating true oil slicks from environmental look-alikes (sun-glare, wind-roughened water, and biological slicks) and microscopic ships.
 
 ---
 
 ## Qualitative Results
 
-Each sample shows **Input SAR Image (left)** | **Ground Truth Mask (center)** | **Model Prediction (right)**.
+Each triplet displays **Satellite SAR Input (left)** | **Ground Truth Mask (center)** | **Model Prediction (right)**.
 
 **Mask Legend:** `Black` Sea Surface · `Cyan` Oil Spill · `Red` Look-alike · `Green` Land · `Brown` Ship
 
@@ -22,52 +22,65 @@ Each sample shows **Input SAR Image (left)** | **Ground Truth Mask (center)** | 
 
 ---
 
-## Quantitative Performance
+## Results (M4D Validation Split — 150 Epochs)
 
-Trained with an effective batch size of 16 to preserve stable BatchNorm statistics while retaining useful gradient noise:
+Logged from the best validation checkpoint (Epoch 147 / 150) at **`512 × 512`** input resolution (effective batch size 16):
 
-| Metric | Result |
+### Overall Metrics
+| Metric | Score |
 | :--- | :---: |
-| **Overall Pixel Accuracy** | `96.27%` |
-| **Mean IoU (mIoU)** | `~70.0%` |
-| **Oil Class IoU** | `~60.0%` |
+| **Mean IoU (mIoU)** | **`74.38%`** |
+| **Mean Dice / F1** | **`83.77%`** |
+| **Mean Recall** | **`82.87%`** |
+| **Overall Pixel Accuracy** | **`97.23%`** |
+| **Input Resolution** | `512 × 512` (bilinear upsampled to native) |
+| **Dataset Split Strategy** | M4D benchmark split: `951` train / `51` validation SAR images (strictly disjoint) |
+
+### Per-Class Breakdown
+| Class | IoU | Dice / F1 | Recall | Role / Challenge |
+| :--- | :---: | :---: | :---: | :--- |
+| **Sea Surface** | `97.13%` | `98.54%` | `98.94%` | Majority background (>85% of pixels) |
+| **Oil Spill** | **`61.15%`** | **`75.08%`** | **`71.12%`** | Primary target; heavily weighted (`8.0×`) |
+| **Look-alike** | `62.72%` | `76.73%` | `79.55%` | Sun-glare, waves, biogenic slicks |
+| **Ships** | `54.66%` | `70.45%` | `66.90%` | Microscopic ~40 px targets |
+| **Land** | `96.22%` | `98.06%` | `97.82%` | Secondary coastal background |
 
 ---
 
-## Dataset (M4D Oil Spill Detection Dataset)
+## Architecture & Loss Engineering
 
-| Split | Images |
-| :--- | :---: |
-| **Training Set** | 951 |
-| **Validation Set** | 51 |
-
-**Classes:**
-1. **Sea Surface** — Majority background
-2. **Oil Spill** — Primary target
-3. **Look-alikes** — Waves, sun-glare, and biological slicks (primary source of false positives)
-4. **Ships** — Microscopic targets (~40 px)
-5. **Land** — Secondary background
-
-### Addressing Background Bias
-Because Sea and Land dominate over 90% of pixels, standard CNNs can achieve high pixel accuracy while missing minority classes. This project prioritizes **per-class Intersection over Union (IoU)**—especially Oil IoU and Ship recall—rather than raw pixel accuracy.
+- **Encoder (`src/training/encoder_models.py`):** Pretrained `EfficientNetV2-S` (Fused-MBConv blocks for parameter-efficient multi-scale feature extraction within constrained VRAM).
+- **Decoder & Refinement (`src/training/seg_models.py`):** `DeepLabV3+` ASPP decoder emitting 256-channel features into a `DepthwiseSeparableConv` refinement stage before the final `1×1` 5-class classifier.
+- **Composite Loss (`src/training/train.py`):** Replaces vanilla Cross-Entropy with **Dice Loss + Focal Tversky Loss + Boundary Loss** and asymmetrical class weights (`8.0×` Oil vs. `0.1×` Sea) to prevent majority-class collapse.
 
 ---
 
-## Model Architecture
+## Quickstart & Reproducible Evaluation
 
-- **Decoder:** `DeepLabV3+` — Uses Atrous Spatial Pyramid Pooling (ASPP) with dilated convolutions to capture multi-scale context for both large oil slicks and tiny ships without losing spatial resolution.
-- **Encoder (Backbone):** `EfficientNetV2-S` — Parameter-efficient Fused-MBConv blocks enabling strong feature extraction within constrained VRAM budgets.
+```bash
+git clone https://github.com/mananchothani2006/Oil-Spill-Detection.git
+cd Oil-Spill-Detection
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
 
----
+### Run Training
+```bash
+python src/training/train.py \
+  --dir_dataset ./dataset \
+  --which_model efficientnet_v2_s_deeplab_v3 \
+  --num_epochs 150
+```
 
-## Loss Engineering (`ProfessorLoss`)
-
-To overcome severe class imbalance and ambiguous boundaries, standard Cross-Entropy was replaced with a composite multi-component loss:
-
-- **Dice Loss:** Directly optimizes geometric overlap (IoU) between predicted and ground-truth masks.
-- **Focal Tversky Loss:** Tuned with asymmetric $\alpha$ and $\beta$ parameters to penalize False Negatives (missed oil) more heavily than False Positives.
-- **Boundary Loss:** Emphasizes crisp mask perimeters to separate oil slicks from fuzzy look-alike edges.
-- **Asymmetrical Class Weighting:** Missing an Oil pixel is penalized at `8.0×`, whereas Sea background is weighted at `0.1×`, directing gradient updates toward minority anomalies.
+### Run Evaluation & Mask Export
+```bash
+python src/training/inference.py \
+  --dir_dataset ./dataset \
+  --num_classes 5 \
+  --which_model efficientnet_v2_s_deeplab_v3 \
+  --file_model_weights ./best_model.pt \
+  --dir_out ./predictions
+```
 
 ---
 
@@ -75,8 +88,18 @@ To overcome severe class imbalance and ambiguous boundaries, standard Cross-Entr
 
 ```text
 Oil-Spill-Detection/
-├── oil_spill_segmentation.ipynb  # End-to-end data pipeline, DeepLabV3+ training & evaluation
-├── assets/                       # Qualitative SAR input / ground-truth / prediction comparisons
-├── LICENSE                       # MIT License
+├── pyproject.toml
+├── requirements.txt
+├── src/
+│   └── training/
+│       ├── dataset.py               # M4D SAR dataset loader & augmentations
+│       ├── encoder_models.py        # EfficientNetV2-S & ResNet backbones
+│       ├── seg_models.py            # DeepLabV3+ + depthwise-separable refinement head
+│       ├── train.py                 # Composite loss training & validation loop
+│       └── inference.py             # CLI evaluation, mIoU/F1 metrics & mask export
+├── notebooks/
+│   └── oil_spill_segmentation.ipynb # Kaggle training run & logged epoch metrics
+├── assets/                          # Side-by-side SAR input / GT / prediction visuals
+├── LICENSE                          # MIT License
 └── README.md
 ```
